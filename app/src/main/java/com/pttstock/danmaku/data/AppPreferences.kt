@@ -122,8 +122,9 @@ class AppPreferences(context: Context) {
         bottomMaxMessages = settingsPrefs.getInt("cfg_bottom_max", 3),
         showAuthor = settingsPrefs.getBoolean("cfg_show_author", true),
         showImages = settingsPrefs.getBoolean("cfg_show_images", true),
-        refreshIntervalSec = settingsPrefs.getFloat("cfg_refresh_sec", 3.0f),
-        showLatestOnStart = settingsPrefs.getBoolean("cfg_show_latest", true)
+        refreshIntervalSec = settingsPrefs.getFloat("cfg_refresh_sec", 2.0f),
+        showLatestOnStart = settingsPrefs.getBoolean("cfg_show_latest", true),
+        kickDuplicateLogin = settingsPrefs.getBoolean("cfg_kick_dup", false)
     )
 
     fun saveDanmakuConfig(cfg: DanmakuConfig) {
@@ -147,6 +148,7 @@ class AppPreferences(context: Context) {
             .putBoolean("cfg_show_images", cfg.showImages)
             .putFloat("cfg_refresh_sec", cfg.refreshIntervalSec)
             .putBoolean("cfg_show_latest", cfg.showLatestOnStart)
+            .putBoolean("cfg_kick_dup", cfg.kickDuplicateLogin)
             .apply()
     }
 

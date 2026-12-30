@@ -49,13 +49,14 @@ class PttWebClient(
         .followRedirects(true)
         .build()
 
-    // Dedicated read timeout for 28s HTTP long-polling (shares connection pool & dispatcher)
+    // Dedicated read timeout for HTTP long-polling (capped at 16s for faster Cloudflare 520 recovery)
     private val longPollHttpClient = okHttpClient.newBuilder()
-        .readTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
         .build()
 
+    // Very short timeout used only to refresh latest longpoll size/sig without blocking /poll
     private val quickLongPollClient = okHttpClient.newBuilder()
-        .readTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
         .build()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -300,7 +301,7 @@ class PttWebClient(
         var etag: String? = null
         var totalArticlePushes = initialArticle.pushes.size
 
-        // === Immediate catch-up: HTML is often cached 1-3 min behind live ===
+        // === Immediate FULL catch-up: drain all queued chunks until we hit the real live tip ===
         val baselinePushes = initialArticle.pushes.toMutableList()
         try {
             when (val lp = fetchLongPoll(longPollUrl, articleUrl, null, null, quickLongPollClient)) {
@@ -310,13 +311,16 @@ class PttWebClient(
                     latestKnownSize = lp.size
                     latestKnownSig = lp.sig
                     latestCacheKey = lp.cacheKey
-                    if (lp.size > polledOffset) {
-                        when (val pr = fetchPollDelta(pollUrl, lp.size, lp.sig, articleUrl)) {
+                    var catchUpRound = 0
+                    while (latestKnownSize > polledOffset && catchUpRound < 6) {
+                        catchUpRound++
+                        when (val pr = fetchPollDelta(pollUrl, latestKnownSize, latestKnownSig, articleUrl)) {
                             is PollDeltaResult.Success -> {
                                 val nextOff = PttWebHtmlParser.extractPollOffset(pr.nextPollUrl)
                                 pollUrl = pr.nextPollUrl
-                                if (nextOff != null && nextOff >= polledOffset) {
-                                    polledOffset = nextOff
+                                val advanced = nextOff != null && nextOff > polledOffset
+                                if (advanced) {
+                                    polledOffset = nextOff!!
                                 }
                                 val catchUp = PttWebHtmlParser.parsePushFragment(
                                     pr.contentHtml,
@@ -326,12 +330,15 @@ class PttWebClient(
                                     baselinePushes.addAll(catchUp)
                                     totalArticlePushes = baselinePushes.size
                                 }
+                                if (!advanced) break
+                                delay(150L)
                             }
                             is PollDeltaResult.Refollow -> {
-                                PttWebHtmlParser.buildRefollowPollUrl(pollUrl, lp.cacheKey, lp.size, lp.sig)?.let {
+                                PttWebHtmlParser.buildRefollowPollUrl(pollUrl, latestCacheKey, latestKnownSize, latestKnownSig)?.let {
                                     pollUrl = it
-                                    polledOffset = lp.size
+                                    polledOffset = latestKnownSize
                                 }
+                                break
                             }
                         }
                     }
@@ -417,11 +424,12 @@ class PttWebClient(
                                     lastUpdateMs = now
                                 )
                             } else {
-                                // Backend announced growth via longpoll but /poll hasn't flushed yet
+                                // Backend announced growth via longpoll but /poll hasn't flushed yet.
+                                // Keep polling /poll directly every 1.2s; refresh longpoll quickly every 4th check
+                                // without If-Modified-Since so it returns latest size/sig immediately.
                                 pendingFlushRetries++
-                                if (pendingFlushRetries % 2 == 0) {
-                                    // Quickly refresh longpoll signature in case newer bytes arrived
-                                    when (val lp = fetchLongPoll(longPollUrl, articleUrl, lastModified, etag, quickLongPollClient)) {
+                                if (pendingFlushRetries % 4 == 0) {
+                                    when (val lp = fetchLongPoll(longPollUrl, articleUrl, null, null, quickLongPollClient)) {
                                         is LongPollResult.Data -> {
                                             lastModified = lp.lastModified ?: lastModified
                                             etag = lp.etag ?: etag
@@ -439,8 +447,6 @@ class PttWebClient(
                                     }
                                 }
                                 if (pendingFlushRetries >= MAX_PENDING_FLUSH_RETRIES) {
-                                    // Re-check longpoll normally instead of hammering /poll
-                                    polledOffset = latestKnownSize
                                     pendingFlushRetries = 0
                                 }
                                 delay(PENDING_POLL_RETRY_MS)
@@ -859,7 +865,7 @@ class PttWebClient(
 
     companion object {
         private const val INITIAL_PREVIEW_COUNT = 6
-        private const val PENDING_POLL_RETRY_MS = 1800L
-        private const val MAX_PENDING_FLUSH_RETRIES = 16
+        private const val PENDING_POLL_RETRY_MS = 1200L
+        private const val MAX_PENDING_FLUSH_RETRIES = 20
     }
 }

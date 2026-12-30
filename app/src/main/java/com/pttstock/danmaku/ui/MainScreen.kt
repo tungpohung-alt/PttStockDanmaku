@@ -138,6 +138,13 @@ fun MainScreen(
     var validationError by remember { mutableStateOf<String?>(null) }
     var showTerminalPreview by remember { mutableStateOf(false) }
 
+    // Auto-expand BBS terminal screen preview whenever WebSocket hits an error or stuck state
+    LaunchedEffect(status.state, status.screenPreview) {
+        if (status.screenPreview.isNotBlank() && status.state == ConnectionState.ERROR) {
+            showTerminalPreview = true
+        }
+    }
+
     fun applyConfig(updated: DanmakuConfig) {
         DanmakuRepository.updateConfig(updated)
         prefs.saveDanmakuConfig(updated)
@@ -273,10 +280,6 @@ fun MainScreen(
                                     validationError = "WebSocket 登入模式請輸入 PTT 帳號與密碼"
                                     return@Button
                                 }
-                                if (config.sourceMode == PttSourceMode.WEBSOCKET_LOGIN && keyword.isBlank()) {
-                                    validationError = "WebSocket 模式需要標題關鍵字（例如 LIVE）來搜尋文章"
-                                    return@Button
-                                }
                                 if (config.sourceMode == PttSourceMode.WEBSOCKET_LOGIN) {
                                     prefs.rememberCredentials = rememberCreds
                                     prefs.saveCredentials(username.trim(), password)
@@ -406,15 +409,15 @@ fun MainScreen(
                         FilterChip(
                             selected = config.sourceMode == PttSourceMode.WEBSOCKET_LOGIN,
                             onClick = { applyConfig(config.copy(sourceMode = PttSourceMode.WEBSOCKET_LOGIN)) },
-                            label = { Text("WebSocket 登入") },
+                            label = { Text("WebSocket（1秒即時）") },
                             modifier = Modifier.weight(1f)
                         )
                     }
                     Text(
                         text = if (config.sourceMode == PttSourceMode.WEB_NO_LOGIN) {
-                            "直接讀取 ptt.cc 網頁版（自動帶 over18=1，八卦版可免登入），不會與其他 PTT App 互搶連線。"
+                            "免帳密直連 ptt.cc 網頁實況串流（自動帶 over18=1），但受限於 PTT 網頁伺服器端緩衝，實測仍會有約 10～25 秒延遲。追求極致即時請用 WebSocket 模式。"
                         } else {
-                            "直連官方 wss://ws.ptt.cc/bbs（最低延遲），帳密以 Android Keystore 硬體加密儲存於本機。"
+                            "直連官方 wss://ws.ptt.cc/bbs，推文約 1 秒內同步（看球賽／盤中首選）。PTT 允許同帳號同時最多 3 組連線，不開啟剔除就不會踢掉其他裝置。帳密僅以 Keystore 硬體加密儲存於本機。"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -474,6 +477,24 @@ fun MainScreen(
                                     prefs.rememberCredentials = it
                                     if (!it) prefs.clearCredentials()
                                 }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("重複登入時剔除其他連線", style = MaterialTheme.typography.bodySmall)
+                                Text(
+                                    "關閉時會保留其他 PTT 連線（上限 3 組）；達上限再開",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = config.kickDuplicateLogin,
+                                onCheckedChange = { applyConfig(config.copy(kickDuplicateLogin = it)) }
                             )
                         }
                     }
@@ -974,10 +995,10 @@ fun MainScreen(
                         )
                     }
                     SliderSetting(
-                        label = "推文刷新間隔（網頁版建議 ≥ 3 秒）",
+                        label = "推文刷新間隔（WebSocket 可設 1 秒真即時）",
                         valueText = "${"%.1f".format(config.refreshIntervalSec)} 秒",
                         value = config.refreshIntervalSec,
-                        valueRange = 1.5f..10f,
+                        valueRange = 1.0f..10f,
                         onValueChange = { applyConfig(config.copy(refreshIntervalSec = it)) }
                     )
 

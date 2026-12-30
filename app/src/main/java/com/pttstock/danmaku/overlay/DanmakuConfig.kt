@@ -31,6 +31,7 @@ data class DanmakuConfig(
     val bottomMaxMessages: Int = 3,
     val showAuthor: Boolean = true,
     val showImages: Boolean = true,
-    val refreshIntervalSec: Float = 3.0f,
-    val showLatestOnStart: Boolean = true
+    val refreshIntervalSec: Float = 2.0f,
+    val showLatestOnStart: Boolean = true,
+    val kickDuplicateLogin: Boolean = false
 )
