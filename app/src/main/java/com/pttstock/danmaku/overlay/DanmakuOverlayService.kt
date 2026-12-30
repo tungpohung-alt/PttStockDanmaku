@@ -8,9 +8,12 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.WindowManager
@@ -21,6 +24,8 @@ import com.pttstock.danmaku.ptt.ArticleTarget
 import com.pttstock.danmaku.ptt.ConnectionState
 import com.pttstock.danmaku.ptt.ImageUrlExtractor
 import com.pttstock.danmaku.ptt.PttPush
+import com.pttstock.danmaku.ptt.PttSourceMode
+import com.pttstock.danmaku.ptt.PttWebClient
 import com.pttstock.danmaku.ptt.PttWebSocketClient
 import com.pttstock.danmaku.ptt.PushTag
 import com.pttstock.danmaku.ptt.StatusSnapshot
@@ -29,17 +34,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Foreground Service managing:
  * 1. The full-screen touch-through transparent [DanmakuOverlayView] drawn above any app.
- * 2. The persistent [PttWebSocketClient] connection to `wss://ws.ptt.cc/bbs`.
- * 3. Notification controls:
- *    - Left button: toggles between "停止彈幕" (detaches overlay & stops PTT without closing service)
- *      and "啟動彈幕" (re-attaches overlay & restarts monitoring using last settings).
- *    - Right button: "關閉" (fully shuts down the service and removes the notification).
+ * 2. Dual PTT backends:
+ *    - [PttWebClient] (default, no login required, supports 18+ boards via `over18=1`)
+ *    - [PttWebSocketClient] (optional, persistent `wss://ws.ptt.cc/bbs` with encrypted credentials)
+ * 3. Notification quick controls ("停止彈幕" / "啟動彈幕" without disconnecting PTT, and "關閉").
  */
 class DanmakuOverlayService : Service() {
 
@@ -47,39 +52,74 @@ class DanmakuOverlayService : Service() {
 
     private var windowManager: WindowManager? = null
     private var overlayView: DanmakuOverlayView? = null
-    private var pttClient: PttWebSocketClient? = null
+    private var pttWebClient: PttWebClient? = null
+    private var pttWsClient: PttWebSocketClient? = null
     private val imageLoader = DanmakuImageLoader()
-    private var statusCollectorJob: Job? = null
+
+    private var webStatusJob: Job? = null
+    private var wsStatusJob: Job? = null
     private var configCollectorJob: Job? = null
 
     private var isForegroundActive = false
     private var isTestModeOnly = false
 
-    // Remember last session config so the notification's "啟動彈幕" button can re-start directly
+    private var activeSourceMode: PttSourceMode = PttSourceMode.WEB_NO_LOGIN
     private var lastUsername: String = ""
     private var lastPassword: String = ""
     private var lastTarget: ArticleTarget? = null
 
+    // Burst pacing: pushes arriving together (e.g. a home run!) are spread smoothly over the
+    // polling interval instead of all popping up in the same frame. Main-thread only.
+    private val pacedQueue = ArrayDeque<PttPush>()
+    private var pacerJob: Job? = null
+
+    // Notification throttling: status updates every poll, but the notification only refreshes
+    // when something meaningful changes (or at most every few seconds).
+    private var lastNotifiedKey: String? = null
+    private var lastNotifyAtMs: Long = 0L
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
 
-        pttClient = PttWebSocketClient { push ->
-            dispatchPushToOverlay(push)
+        pttWebClient = PttWebClient { push ->
+            submitPush(push)
+        }
+        pttWsClient = PttWebSocketClient { push ->
+            submitPush(push)
         }
 
-        statusCollectorJob = serviceScope.launch {
-            pttClient?.status?.collect { snapshot ->
-                DanmakuRepository.updateStatus(snapshot)
-                updateNotification(snapshot)
+        webStatusJob = serviceScope.launch {
+            pttWebClient?.status?.collect { snapshot ->
+                if (activeSourceMode == PttSourceMode.WEB_NO_LOGIN && !isTestModeOnly) {
+                    DanmakuRepository.updateStatus(snapshot)
+                    maybeUpdateNotification(snapshot)
+                }
+            }
+        }
+
+        wsStatusJob = serviceScope.launch {
+            pttWsClient?.status?.collect { snapshot ->
+                if (activeSourceMode == PttSourceMode.WEBSOCKET_LOGIN && !isTestModeOnly) {
+                    DanmakuRepository.updateStatus(snapshot)
+                    maybeUpdateNotification(snapshot)
+                }
             }
         }
 
         configCollectorJob = serviceScope.launch {
             DanmakuRepository.config.collect { cfg ->
                 overlayView?.updateConfig(cfg)
-                pttClient?.updateRefreshInterval(cfg.refreshIntervalSec)
+                pttWebClient?.updateRefreshInterval(cfg.refreshIntervalSec)
+                pttWsClient?.updateRefreshInterval(cfg.refreshIntervalSec)
             }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        overlayView?.let { view ->
+            view.requestLayout()
+            view.invalidate()
         }
     }
 
@@ -111,34 +151,53 @@ class DanmakuOverlayService : Service() {
             return
         }
 
+        val sourceModeName = intent.getStringExtra(EXTRA_SOURCE_MODE)
+        val sourceMode = try {
+            if (sourceModeName != null) enumValueOf<PttSourceMode>(sourceModeName)
+            else PttSourceMode.WEB_NO_LOGIN
+        } catch (_: IllegalArgumentException) {
+            PttSourceMode.WEB_NO_LOGIN
+        }
+
+        val board = intent.getStringExtra(EXTRA_BOARD).orEmpty().ifBlank { "Baseball" }
+        val keyword = intent.getStringExtra(EXTRA_KEYWORD).orEmpty()
+        val articleUrl = intent.getStringExtra(EXTRA_ARTICLE_URL).orEmpty()
+        val articleTitle = intent.getStringExtra(EXTRA_ARTICLE_TITLE).orEmpty()
+        val target = ArticleTarget(
+            board = board,
+            keyword = keyword,
+            articleUrl = articleUrl,
+            articleTitle = articleTitle
+        )
+
         val staged = DanmakuRepository.consumeCredentials()
         val username = staged?.first ?: lastUsername
         val password = staged?.second ?: lastPassword
-        val board = intent.getStringExtra(EXTRA_BOARD).orEmpty().ifBlank { "Stock" }
-        val keyword = intent.getStringExtra(EXTRA_KEYWORD).orEmpty().ifBlank { "盤中閒聊" }
 
-        if (username.isBlank() || password.isBlank()) {
+        if (sourceMode == PttSourceMode.WEBSOCKET_LOGIN && (username.isBlank() || password.isBlank())) {
             DanmakuRepository.updateStatus(
                 StatusSnapshot(
                     state = ConnectionState.ERROR,
-                    message = "請先輸入 PTT 帳號與密碼"
+                    message = "WebSocket 登入模式請先輸入 PTT 帳號與密碼"
                 )
             )
             if (!isForegroundActive) stopSelf()
             return
         }
 
-        val target = ArticleTarget(board = board, keyword = keyword)
-
-        val sameRunningSession = pttClient?.isRunning() == true &&
+        val activeClientRunning = isActiveClientRunning(sourceMode)
+        val sameRunningSession = activeClientRunning &&
             !isTestModeOnly &&
-            username == lastUsername &&
-            password == lastPassword &&
-            target == lastTarget
+            sourceMode == activeSourceMode &&
+            target == lastTarget &&
+            (sourceMode == PttSourceMode.WEB_NO_LOGIN || (username == lastUsername && password == lastPassword))
 
-        lastUsername = username
-        lastPassword = password
+        activeSourceMode = sourceMode
         lastTarget = target
+        if (sourceMode == PttSourceMode.WEBSOCKET_LOGIN) {
+            lastUsername = username
+            lastPassword = password
+        }
         isTestModeOnly = false
 
         if (sameRunningSession) {
@@ -150,16 +209,26 @@ class DanmakuOverlayService : Service() {
             ensureOverlayAttached()
             updateNotification(DanmakuRepository.status.value)
         } else {
-            startMonitoringSession(username, password, target, clearHistory = true)
+            startMonitoringSession(sourceMode, username, password, target, clearHistory = true)
         }
     }
 
     private fun startMonitoringSession(
+        sourceMode: PttSourceMode,
         username: String,
         password: String,
         target: ArticleTarget,
         clearHistory: Boolean
     ) {
+        // Always stop the inactive backend so only one client runs at a time
+        if (sourceMode == PttSourceMode.WEB_NO_LOGIN) {
+            pttWsClient?.stop()
+        } else {
+            pttWebClient?.stop()
+        }
+
+        activeSourceMode = sourceMode
+        isTestModeOnly = false
         DanmakuRepository.setDanmakuActive(true)
         if (!isForegroundActive) {
             startForegroundCompat(buildNotification(DanmakuRepository.status.value))
@@ -168,21 +237,31 @@ class DanmakuOverlayService : Service() {
         ensureOverlayAttached()
         if (clearHistory) {
             DanmakuRepository.clearHistory()
+            pacedQueue.clear()
+            overlayView?.clearAll()
         }
 
         val cfg = DanmakuRepository.config.value
-        pttClient?.start(
-            username = username,
-            password = password,
-            target = target,
-            refreshIntervalSec = cfg.refreshIntervalSec,
-            showLatestOnStart = cfg.showLatestOnStart
-        )
+        if (sourceMode == PttSourceMode.WEB_NO_LOGIN) {
+            pttWebClient?.start(
+                target = target,
+                refreshIntervalSec = cfg.refreshIntervalSec,
+                showLatestOnStart = cfg.showLatestOnStart
+            )
+        } else {
+            pttWsClient?.start(
+                username = username,
+                password = password,
+                target = target,
+                refreshIntervalSec = cfg.refreshIntervalSec,
+                showLatestOnStart = cfg.showLatestOnStart
+            )
+        }
         updateNotification(DanmakuRepository.status.value)
     }
 
     private fun handleStopDanmaku() {
-        // Keep PTT WebSocket connection alive; only detach the overlay window
+        // Keep PTT connection alive; only detach the overlay window
         DanmakuRepository.setDanmakuActive(false)
         detachOverlay()
         updateNotification(DanmakuRepository.status.value)
@@ -199,7 +278,7 @@ class DanmakuOverlayService : Service() {
             return
         }
 
-        if (pttClient?.isRunning() == true && !isTestModeOnly) {
+        if (isActiveClientRunning(activeSourceMode) && !isTestModeOnly) {
             DanmakuRepository.setDanmakuActive(true)
             ensureOverlayAttached()
             updateNotification(DanmakuRepository.status.value)
@@ -207,11 +286,16 @@ class DanmakuOverlayService : Service() {
         }
 
         val target = lastTarget
-        if (!isTestModeOnly && target != null && lastUsername.isNotBlank() && lastPassword.isNotBlank()) {
-            startMonitoringSession(lastUsername, lastPassword, target, clearHistory = false)
-        } else {
-            handleTestDanmaku()
+        if (!isTestModeOnly && target != null) {
+            if (activeSourceMode == PttSourceMode.WEB_NO_LOGIN) {
+                startMonitoringSession(activeSourceMode, "", "", target, clearHistory = false)
+                return
+            } else if (lastUsername.isNotBlank() && lastPassword.isNotBlank()) {
+                startMonitoringSession(activeSourceMode, lastUsername, lastPassword, target, clearHistory = false)
+                return
+            }
         }
+        handleTestDanmaku()
     }
 
     private fun handleTestDanmaku() {
@@ -225,12 +309,14 @@ class DanmakuOverlayService : Service() {
             return
         }
 
-        if (lastTarget == null) {
+        if (!isActiveClientRunning(activeSourceMode)) {
             isTestModeOnly = true
         }
 
         val testSnapshot = StatusSnapshot(
             state = ConnectionState.IDLE,
+            board = lastTarget?.board ?: "Baseball",
+            articleLabel = "MLB LAD vs NYY 測試預覽",
             message = "測試彈幕模式（透明覆蓋預覽中）"
         )
         DanmakuRepository.setDanmakuActive(true)
@@ -243,14 +329,41 @@ class DanmakuOverlayService : Service() {
         ensureOverlayAttached()
 
         val samples = listOf(
-            PttPush(PushTag.PUSH, "tsmc2330", "噴噴噴！台積電直接鎖漲停啦！！", "09:01"),
-            PttPush(PushTag.BOO, "emptyhand", "丸子 又套在山頂吹風了 995", "09:01"),
-            PttPush(PushTag.ARROW, "stockking", "今天量縮震盪，大家手腳綁好別亂追！", "09:02"),
-            PttPush(PushTag.PUSH, "chartmaster", "對帳單來了 https://picsum.photos/id/1015/240/160.jpg", "09:03"),
-            PttPush(PushTag.PUSH, "nvda999", "開高走高 各位抓穩了起飛囉～", "09:03")
+            PttPush(PushTag.PUSH, "ohtani17", "大谷翔平炸裂啦！！超大號全壘打！！", "10:15"),
+            PttPush(PushTag.BOO, "yankees99", "完了 牛棚又在放火了 到底在投什麼", "10:15"),
+            PttPush(PushTag.ARROW, "mlbviewer", "滿球數對決 這顆滑球掉得超漂亮！", "10:16"),
+            PttPush(PushTag.PUSH, "dodgerswin", "現場氣氛超嗨 https://picsum.photos/id/1015/280/180.jpg", "10:16"),
+            PttPush(PushTag.PUSH, "baseballfan", "雙殺守備！！宇宙道奇穩了嗎？", "10:17"),
+            PttPush(PushTag.ARROW, "judge99", "九局下最後反攻 大家抓穩了～", "10:17")
         )
         samples.forEach { push ->
-            dispatchPushToOverlay(push)
+            submitPush(push)
+        }
+    }
+
+    /** Thread-safe entry point: hops to the main thread and feeds the burst pacer. */
+    private fun submitPush(push: PttPush) {
+        serviceScope.launch {
+            if (pacedQueue.size >= MAX_PACED_BACKLOG) {
+                pacedQueue.removeFirst() // drop stale pushes if we fall far behind
+            }
+            pacedQueue.addLast(push)
+            ensurePacer()
+        }
+    }
+
+    private fun ensurePacer() {
+        if (pacerJob?.isActive == true) return
+        pacerJob = serviceScope.launch {
+            while (pacedQueue.isNotEmpty()) {
+                dispatchPushToOverlay(pacedQueue.removeFirst())
+                if (pacedQueue.isEmpty()) break
+                val intervalMs = (DanmakuRepository.config.value.refreshIntervalSec * 1000f)
+                    .toLong()
+                    .coerceIn(1500L, 10_000L)
+                val perItemMs = (intervalMs / (pacedQueue.size + 1)).coerceIn(60L, 700L)
+                delay(perItemMs)
+            }
         }
     }
 
@@ -287,12 +400,21 @@ class DanmakuOverlayService : Service() {
         lastUsername = ""
         lastPassword = ""
         DanmakuRepository.clearStagedCredentials()
-        pttClient?.stop()
+        pacerJob?.cancel()
+        pacerJob = null
+        pacedQueue.clear()
+        pttWebClient?.stop()
+        pttWsClient?.stop()
         detachOverlay()
         DanmakuRepository.setDanmakuActive(false)
         DanmakuRepository.updateStatus(StatusSnapshot(ConnectionState.IDLE, "已停止"))
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun isActiveClientRunning(mode: PttSourceMode): Boolean = when (mode) {
+        PttSourceMode.WEB_NO_LOGIN -> pttWebClient?.isRunning() == true
+        PttSourceMode.WEBSOCKET_LOGIN -> pttWsClient?.isRunning() == true
     }
 
     private fun ensureOverlayAttached() {
@@ -320,6 +442,15 @@ class DanmakuOverlayService : Service() {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
+            // Android 12+ blocks touches that pass through an overlay of another app unless the
+            // window opacity is <= the system's maximum obscuring opacity (0.8 by default).
+            // Without this, the video app underneath could not be tapped (pause / seek).
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val maxOpacity = getSystemService(InputManager::class.java)
+                    ?.maximumObscuringOpacityForTouch
+                    ?: 0.8f
+                alpha = maxOpacity.coerceIn(0.1f, 0.8f)
+            }
         }
 
         wm.addView(view, params)
@@ -345,6 +476,16 @@ class DanmakuOverlayService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun maybeUpdateNotification(snapshot: StatusSnapshot) {
+        if (!isForegroundActive) return
+        val key = "${snapshot.state}|${snapshot.board}|${snapshot.articleLabel}|${DanmakuRepository.isDanmakuActive.value}"
+        val now = SystemClock.elapsedRealtime()
+        if (key == lastNotifiedKey && now - lastNotifyAtMs < NOTIFICATION_MIN_INTERVAL_MS) return
+        lastNotifiedKey = key
+        lastNotifyAtMs = now
+        updateNotification(snapshot)
     }
 
     private fun updateNotification(snapshot: StatusSnapshot) {
@@ -382,7 +523,12 @@ class DanmakuOverlayService : Service() {
         )
 
         val title = buildString {
-            append("PTT 股板彈幕")
+            append("PTT 推文彈幕")
+            if (snapshot.board.isNotBlank()) {
+                append(" [")
+                append(snapshot.board)
+                append("]")
+            }
             if (snapshot.articleLabel.isNotBlank()) {
                 append(" · ")
                 append(snapshot.articleLabel)
@@ -391,8 +537,8 @@ class DanmakuOverlayService : Service() {
 
         val contentText = if (isDanmakuActive) {
             "${snapshot.message}（已收 ${snapshot.totalPushesSeen} 推）"
-        } else if (pttClient?.isRunning() == true) {
-            "彈幕已停止（PTT 連線保持中 · 已收 ${snapshot.totalPushesSeen} 推）"
+        } else if (isActiveClientRunning(activeSourceMode)) {
+            "彈幕已暫停（PTT 監控保持中 · 已收 ${snapshot.totalPushesSeen} 推）"
         } else {
             "彈幕已停止，點「啟動彈幕」可再次開啟"
         }
@@ -428,16 +574,15 @@ class DanmakuOverlayService : Service() {
     }
 
     override fun onDestroy() {
-        isForegroundActive = false
+        webStatusJob?.cancel()
+        wsStatusJob?.cancel()
+        configCollectorJob?.cancel()
         lastUsername = ""
         lastPassword = ""
         DanmakuRepository.clearStagedCredentials()
-        statusCollectorJob?.cancel()
-        configCollectorJob?.cancel()
-        pttClient?.destroy()
-        imageLoader.shutdown()
+        pttWebClient?.destroy()
+        pttWsClient?.destroy()
         detachOverlay()
-        DanmakuRepository.setDanmakuActive(false)
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -447,27 +592,40 @@ class DanmakuOverlayService : Service() {
     companion object {
         private const val CHANNEL_ID = "ptt_danmaku_overlay_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val MAX_PACED_BACKLOG = 150
+        private const val NOTIFICATION_MIN_INTERVAL_MS = 5000L
 
-        const val ACTION_START = "com.pttstock.danmaku.action.START"
-        const val ACTION_STOP_DANMAKU = "com.pttstock.danmaku.action.STOP_DANMAKU"
-        const val ACTION_RESUME_DANMAKU = "com.pttstock.danmaku.action.RESUME_DANMAKU"
-        const val ACTION_CLOSE_SERVICE = "com.pttstock.danmaku.action.CLOSE_SERVICE"
-        const val ACTION_TEST_DANMAKU = "com.pttstock.danmaku.action.TEST_DANMAKU"
+        const val ACTION_START = "com.ptt.livedanmaku.action.START"
+        const val ACTION_STOP_DANMAKU = "com.ptt.livedanmaku.action.STOP_DANMAKU"
+        const val ACTION_RESUME_DANMAKU = "com.ptt.livedanmaku.action.RESUME_DANMAKU"
+        const val ACTION_CLOSE_SERVICE = "com.ptt.livedanmaku.action.CLOSE_SERVICE"
+        const val ACTION_TEST_DANMAKU = "com.ptt.livedanmaku.action.TEST_DANMAKU"
 
+        const val EXTRA_SOURCE_MODE = "extra_source_mode"
         const val EXTRA_BOARD = "extra_board"
         const val EXTRA_KEYWORD = "extra_keyword"
+        const val EXTRA_ARTICLE_URL = "extra_article_url"
+        const val EXTRA_ARTICLE_TITLE = "extra_article_title"
 
         fun startMonitoring(
             context: Context,
+            sourceMode: PttSourceMode,
             username: String,
             password: String,
             target: ArticleTarget
         ) {
-            DanmakuRepository.stageCredentials(username, password)
+            if (sourceMode == PttSourceMode.WEBSOCKET_LOGIN) {
+                DanmakuRepository.stageCredentials(username, password)
+            } else {
+                DanmakuRepository.clearStagedCredentials()
+            }
             val intent = Intent(context, DanmakuOverlayService::class.java).apply {
                 action = ACTION_START
+                putExtra(EXTRA_SOURCE_MODE, sourceMode.name)
                 putExtra(EXTRA_BOARD, target.board)
                 putExtra(EXTRA_KEYWORD, target.keyword)
+                putExtra(EXTRA_ARTICLE_URL, target.articleUrl)
+                putExtra(EXTRA_ARTICLE_TITLE, target.articleTitle)
             }
             context.startForegroundService(intent)
         }

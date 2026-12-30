@@ -18,7 +18,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.pttstock.danmaku"
+        applicationId = "com.ptt.livedanmaku"
         minSdk = 26
         targetSdk = 35
         versionCode = 1
@@ -64,6 +64,13 @@ android {
     buildFeatures {
         compose = true
     }
+
+    testOptions {
+        unitTests.all {
+            // Opt-in live network smoke test: ./gradlew testDebugUnitTest -PpttLive=true
+            it.systemProperty("ptt.live", project.findProperty("pttLive")?.toString() ?: "false")
+        }
+    }
 }
 
 dependencies {
@@ -79,6 +86,7 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jsoup:jsoup:1.18.3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 

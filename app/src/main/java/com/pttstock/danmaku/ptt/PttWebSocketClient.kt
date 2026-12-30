@@ -50,7 +50,7 @@ class PttWebSocketClient(
             raw.replace(CONTROL_CHAR_REGEX, "").trim()
 
         private fun sanitizeBoardName(raw: String): String =
-            raw.replace(BOARD_ALLOWED_REGEX, "").ifBlank { "Stock" }
+            raw.replace(BOARD_ALLOWED_REGEX, "").ifBlank { "Baseball" }
     }
 
     private val okHttpClient = OkHttpClient.Builder()
@@ -121,7 +121,7 @@ class PttWebSocketClient(
         this.password = password.replace(CONTROL_CHAR_REGEX, "")
         this.target = ArticleTarget(
             board = sanitizeBoardName(target.board),
-            keyword = sanitizeTerminalInput(target.keyword).ifBlank { "盤中閒聊" }
+            keyword = sanitizeTerminalInput(target.keyword).ifBlank { "LIVE" }
         )
         this.refreshIntervalMs = (refreshIntervalSec * 1000L).toLong().coerceIn(1000L, 15000L)
         this.initialPreviewCount = if (showLatestOnStart) 3 else 0
