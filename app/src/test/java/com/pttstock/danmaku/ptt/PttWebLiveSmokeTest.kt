@@ -12,7 +12,7 @@ import java.util.Collections
 
 /**
  * Opt-in smoke test against the real ptt.cc website (no login).
- * Run with: ./gradlew testDebugUnitTest -PpttLive=true
+ * Run with: ./gradlew testDebugUnitTest -PpttLive=true --info
  */
 class PttWebLiveSmokeTest {
 
@@ -63,42 +63,51 @@ class PttWebLiveSmokeTest {
     }
 
     @Test
-    fun monitoringSession_reachesMonitoringAndEmitsInitialPushes() = runBlocking {
-        val received = Collections.synchronizedList(mutableListOf<PttPush>())
-        val client = PttWebClient { received.add(it) }
+    fun stockIntradayLiveStream_receivesBrandNewRealTimePushes() = runBlocking {
+        val startMs = System.currentTimeMillis()
+        val received = Collections.synchronizedList(mutableListOf<Pair<Double, PttPush>>())
+        val client = PttWebClient { push ->
+            val elapsed = (System.currentTimeMillis() - startMs) / 1000.0
+            received.add(elapsed to push)
+            println("LIVE +${"%.1f".format(elapsed)}s  ${push.tag.symbol} ${push.author}: ${push.content} (${push.timestamp})")
+        }
         try {
-            // Pick a recent Baseball article that already has pushes
-            val (articles, _) = client.fetchBoardArticles("Baseball").getOrThrow()
-            val target = articles.filterNot { it.isPinned }
-                .firstOrNull { (it.pushCount.toIntOrNull() ?: 0) >= 10 || it.pushCount == "爆" }
-                ?: articles.first()
-            println("Monitoring: ${target.title} (${target.url})")
+            val (results, _) = client.fetchBoardArticles("Stock", keyword = "閒聊").getOrThrow()
+            val target = results.firstOrNull { it.title.contains("盤中閒聊") } ?: results.first()
+            println("=== Live stream target: ${target.title} (${target.url}) ===")
 
+            // showLatestOnStart = false ensures ONLY brand-new real-time pushes are counted!
             client.start(
-                ArticleTarget(board = "Baseball", articleUrl = target.url, articleTitle = target.title),
-                refreshIntervalSec = 3f,
-                showLatestOnStart = true
+                ArticleTarget(board = "Stock", articleUrl = target.url, articleTitle = target.title),
+                refreshIntervalSec = 2f,
+                showLatestOnStart = false
             )
 
             val reached = withTimeoutOrNull(20_000L) {
                 while (client.status.value.state != ConnectionState.MONITORING) delay(200)
                 true
             } ?: false
-            println("Status: ${client.status.value}")
+            println("Status after connect: ${client.status.value.message}, isLiveStreaming=${client.isLiveStreaming()}")
             assertTrue("Should reach MONITORING", reached)
+            assertTrue("Should use PTT /v1/longpoll + /poll live streaming", client.isLiveStreaming())
 
-            // Let a second poll happen; dedup must not re-emit the same pushes
-            delay(4_000L)
-            println("Received ${received.size} pushes:")
-            received.forEach { println("  ${it.tag.symbol} ${it.author}: ${it.content} (${it.timestamp})") }
-            assertTrue(received.size in 1..64)
-            val keys = received.map { "${it.author}|${it.content}|${it.timestamp}|${it.lineNumber}" }
-            assertEquals("No duplicate emissions", keys.size, keys.toSet().size)
+            // Wait up to 40s for brand-new real-time pushes to stream in
+            val gotLive = withTimeoutOrNull(40_000L) {
+                while (received.isEmpty()) delay(250)
+                // Keep observing for 15 more seconds to verify continuous streaming!
+                delay(15_000L)
+                true
+            } ?: false
 
-            // Stop must take effect immediately: status IDLE and no more pushes afterwards
+            println("TOTAL brand-new live pushes received: ${received.size}")
+            println("Final status: ${client.status.value.message}")
+            assertEquals("Stream must remain in MONITORING without HTTP errors", ConnectionState.MONITORING, client.status.value.state)
+            assertTrue("Should receive brand-new live pushes within 40s on hot Stock chat thread", gotLive && received.isNotEmpty())
+
+            // Ensure stop terminates immediately
             client.stop()
             val countAtStop = received.size
-            delay(4_000L)
+            delay(3_000L)
             assertEquals(ConnectionState.IDLE, client.status.value.state)
             assertEquals(countAtStop, received.size)
         } finally {

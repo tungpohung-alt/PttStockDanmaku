@@ -128,6 +128,65 @@ class PttWebHtmlParserTest {
     }
 
     @Test
+    fun parseArticlePage_extractsPollingMetadataAndDecodesEntities() {
+        val html = """
+            <html><body>
+              <div id="article-polling"
+                   data-pollurl="/poll/Stock/M.1798590603.A.6E9.html?cacheKey=2117-671464102&amp;offset=233692&amp;offset-sig=abc123"
+                   data-longpollurl="/v1/longpoll?id=c184b990"
+                   data-offset="233692"></div>
+            </body></html>
+        """.trimIndent()
+
+        val parsed = PttWebHtmlParser.parseArticlePage(html)
+        assertNotNull(parsed.pollingMeta)
+        val meta = parsed.pollingMeta!!
+        assertEquals(
+            "https://www.ptt.cc/poll/Stock/M.1798590603.A.6E9.html?cacheKey=2117-671464102&offset=233692&offset-sig=abc123",
+            meta.pollUrl
+        )
+        assertEquals("https://www.ptt.cc/v1/longpoll?id=c184b990", meta.longPollUrl)
+        assertEquals(233692L, meta.offset)
+        assertEquals(233692L, PttWebHtmlParser.extractPollOffset(meta.pollUrl))
+
+        val refollow = PttWebHtmlParser.buildRefollowPollUrl(meta.pollUrl, "2117-999", 250000L, "sig+/=")
+        assertEquals(
+            "https://www.ptt.cc/poll/Stock/M.1798590603.A.6E9.html?cacheKey=2117-999&offset=250000&offset-sig=sig%2B%2F%3D",
+            refollow
+        )
+    }
+
+    @Test
+    fun parsePushFragment_andIncrementalDeduplicator_avoidOverlapDuplicates() {
+        val frag = """
+            <div class="push"><span class="hl push-tag">推 </span><span class="f3 hl push-userid">u1</span><span class="f3 push-content">: 買進!</span><span class="push-ipdatetime"> 12/30 11:17</span></div>
+            <div class="push"><span class="f1 hl push-tag">→ </span><span class="f3 hl push-userid">u2</span><span class="f3 push-content">: 噴噴噴</span><span class="push-ipdatetime"> 12/30 11:17</span></div>
+        """.trimIndent()
+
+        val parsed = PttWebHtmlParser.parsePushFragment(frag, startLineNumber = 100)
+        assertEquals(2, parsed.size)
+        assertEquals(100, parsed[0].lineNumber)
+        assertEquals("u1", parsed[0].author)
+        assertEquals("買進!", parsed[0].content)
+        assertEquals("12/30 11:17", parsed[0].timestamp)
+
+        val dedup = PttWebPushDeduplicator()
+        val p1 = PttPush(PushTag.PUSH, "a", "one", "11:17")
+        val p2 = PttPush(PushTag.PUSH, "b", "two", "11:17")
+        val p3 = PttPush(PushTag.ARROW, "c", "three", "11:17")
+        val p4 = PttPush(PushTag.BOO, "d", "four", "11:18")
+        dedup.seedBaseline(listOf(p1, p2))
+
+        // Overlapping chunk containing p2 + genuinely new p3
+        assertEquals(listOf(p3), dedup.filterIncremental(listOf(p2, p3)))
+        // Identical push repeated cleanly
+        assertTrue(dedup.filterIncremental(listOf(p3)).isEmpty())
+        // New push + another push with identical content from a different user
+        val p4dup = PttPush(PushTag.BOO, "e", "four", "11:18")
+        assertEquals(listOf(p4, p4dup), dedup.filterIncremental(listOf(p4, p4dup)))
+    }
+
+    @Test
     fun deduplicator_handlesInitialPreviewAppendsAndDeletedEarlierPush() {
         val dedup = PttWebPushDeduplicator()
         val p1 = PttPush(PushTag.PUSH, "a", "one", "09:01")

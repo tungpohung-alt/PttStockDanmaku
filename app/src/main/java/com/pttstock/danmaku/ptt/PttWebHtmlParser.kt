@@ -4,7 +4,8 @@ import org.jsoup.Jsoup
 import org.jsoup.nodes.Element
 
 /**
- * Pure HTML parser and push deduplicator for PTT web pages (`https://www.ptt.cc/bbs/...`).
+ * Pure HTML parser and push deduplicator for PTT web pages (`https://www.ptt.cc/bbs/...`)
+ * as well as incremental push fragments returned by PTT's live `/poll/...` endpoint.
  */
 object PttWebHtmlParser {
 
@@ -22,6 +23,7 @@ object PttWebHtmlParser {
     private val ARTICLE_EPOCH_REGEX = Regex("""M\.(\d+)\.A\.""")
     private val TIMESTAMP_REGEX = Regex("""(\d{1,2}/\d{1,2}\s+\d{2}:\d{2}|\d{2}:\d{2})""")
     private val OG_TITLE_SUFFIX_REGEX = Regex("""\s*-\s*看板\s*[^-]+-\s*批踢踢實業坊\s*$""")
+    private val POLL_OFFSET_REGEX = Regex("""[?&]offset=(\d+)""")
 
     fun normalizeBoardName(raw: String): String =
         raw.trim().replace(BOARD_ALLOWED_REGEX, "")
@@ -43,6 +45,39 @@ object PttWebHtmlParser {
 
     fun isValidBoardListUrl(url: String): Boolean =
         INDEX_OR_SEARCH_URL_REGEX.matches(url.trim())
+
+    fun normalizePttUrl(rawHref: String): String {
+        val href = rawHref.trim()
+        return when {
+            href.startsWith("https://") -> href
+            href.startsWith("http://") -> "https://" + href.removePrefix("http://")
+            href.startsWith("/") -> "$PTT_WEB_ORIGIN$href"
+            else -> "$PTT_WEB_ORIGIN/$href"
+        }
+    }
+
+    /** Extracts the `offset=<bytes>` query parameter from a PTT `/poll/...` URL. */
+    fun extractPollOffset(pollUrl: String): Long? =
+        POLL_OFFSET_REGEX.find(pollUrl)?.groupValues?.get(1)?.toLongOrNull()
+
+    /**
+     * Reconstructs the poll URL after `/poll` returns `success = false`, matching PTT's `bbs.js`
+     * `refollow(data)` behavior.
+     */
+    fun buildRefollowPollUrl(
+        currentPollUrl: String,
+        cacheKey: String,
+        size: Long,
+        sig: String
+    ): String? {
+        if (cacheKey.isBlank() || sig.isBlank()) return null
+        val qIdx = currentPollUrl.indexOf('?')
+        if (qIdx < 0) return null
+        val base = currentPollUrl.substring(0, qIdx)
+        val encKey = java.net.URLEncoder.encode(cacheKey, "UTF-8")
+        val encSig = java.net.URLEncoder.encode(sig, "UTF-8")
+        return "$base?cacheKey=$encKey&offset=$size&offset-sig=$encSig"
+    }
 
     /**
      * Parses a PTT board index or search result page.
@@ -68,12 +103,7 @@ object PttWebHtmlParser {
             val link = el.selectFirst(".title > a") ?: continue
             val href = link.attr("href").trim()
             if (href.isEmpty()) continue
-            val fullUrl = when {
-                href.startsWith("https://") -> href
-                href.startsWith("http://") -> "https://" + href.removePrefix("http://")
-                href.startsWith("/") -> "$PTT_WEB_ORIGIN$href"
-                else -> "$PTT_WEB_ORIGIN/$href"
-            }
+            val fullUrl = normalizePttUrl(href)
             val title = link.text().trim()
             if (title.isEmpty()) continue
 
@@ -102,7 +132,7 @@ object PttWebHtmlParser {
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?.let { href ->
-                val resolved = if (href.startsWith("/")) "$PTT_WEB_ORIGIN$href" else href
+                val resolved = normalizePttUrl(href)
                 if (isValidBoardListUrl(resolved)) resolved else null
             }
 
@@ -113,7 +143,8 @@ object PttWebHtmlParser {
     }
 
     /**
-     * Parses a PTT article HTML page and returns its title and all pushes in chronological order.
+     * Parses a PTT article HTML page and returns its title, pushes, and live polling metadata
+     * (`#article-polling`) when available.
      */
     fun parseArticlePage(html: String): ParsedWebArticle {
         val doc = Jsoup.parse(html, PTT_WEB_ORIGIN)
@@ -133,9 +164,38 @@ object PttWebHtmlParser {
             .orEmpty()
 
         val title = metaTitle.ifBlank { ogTitle }
+        val pushes = parsePushElements(doc.select("div.push"))
 
+        val pollingDiv = doc.selectFirst("div#article-polling")
+        val pollingMeta = pollingDiv?.let { div ->
+            val pollAttr = div.attr("data-pollurl").trim()
+            val longPollAttr = div.attr("data-longpollurl").trim()
+            val offsetAttr = div.attr("data-offset").trim().toLongOrNull()
+            if (pollAttr.isNotEmpty() && longPollAttr.isNotEmpty() && offsetAttr != null) {
+                PollingMeta(
+                    pollUrl = normalizePttUrl(pollAttr),
+                    longPollUrl = normalizePttUrl(longPollAttr),
+                    offset = offsetAttr
+                )
+            } else {
+                null
+            }
+        }
+
+        return ParsedWebArticle(title = title, pushes = pushes, pollingMeta = pollingMeta)
+    }
+
+    /**
+     * Parses an incremental `contentHtml` fragment returned by PTT's `/poll/...` endpoint.
+     */
+    fun parsePushFragment(contentHtml: String, startLineNumber: Int = 1): List<PttPush> {
+        if (contentHtml.isBlank()) return emptyList()
+        val doc = Jsoup.parseBodyFragment(contentHtml, PTT_WEB_ORIGIN)
+        return parsePushElements(doc.select("div.push"), startLineNumber)
+    }
+
+    private fun parsePushElements(pushEls: List<Element>, startLineNumber: Int = 1): List<PttPush> {
         val pushes = mutableListOf<PttPush>()
-        val pushEls = doc.select("div.push")
         pushEls.forEachIndexed { idx, el ->
             val tagRaw = el.selectFirst(".push-tag")?.text()?.trim().orEmpty()
             if (tagRaw.isEmpty()) return@forEachIndexed
@@ -155,18 +215,18 @@ object PttWebHtmlParser {
                     author = author,
                     content = content,
                     timestamp = timestamp,
-                    lineNumber = idx + 1
+                    lineNumber = startLineNumber + idx
                 )
             )
         }
-
-        return ParsedWebArticle(title = title, pushes = pushes)
+        return pushes
     }
 }
 
 /**
- * Computes newly appended pushes across repeated full-page snapshots of the same PTT web article.
- * Handles edited or deleted earlier pushes without re-emitting already seen pushes.
+ * Deduplicates PTT pushes across both:
+ * 1. Repeated full-page HTML snapshots (`diffNewPushes`).
+ * 2. Incremental `/poll/...` chunks that may slightly overlap the previous baseline (`filterIncremental`).
  */
 class PttWebPushDeduplicator {
 
@@ -179,10 +239,76 @@ class PttWebPushDeduplicator {
 
     private var initialized = false
     private var lastKeys: List<PushKey> = emptyList()
+    private val seenWindow = ArrayDeque<PushKey>()
+    private val seenCounts = HashMap<PushKey, Int>()
 
     fun reset() {
         initialized = false
         lastKeys = emptyList()
+        seenWindow.clear()
+        seenCounts.clear()
+    }
+
+    /** Seeds the rolling deduplication window with an initial baseline (e.g. HTML + catch-up). */
+    fun seedBaseline(pushes: List<PttPush>) {
+        reset()
+        initialized = true
+        val keys = pushes.map { it.toKey() }
+        lastKeys = keys.takeLast(SEEN_WINDOW_CAPACITY)
+        for (k in lastKeys) {
+            recordSeen(k)
+        }
+    }
+
+    /**
+     * Filters an incremental chunk of pushes from `/poll/...` so overlapping boundaries never
+     * re-emit already seen pushes, while genuinely new repeated pushes still pass through.
+     */
+    fun filterIncremental(chunk: List<PttPush>): List<PttPush> {
+        if (chunk.isEmpty()) return emptyList()
+
+        // First check if a prefix of `chunk` overlaps a suffix of `lastKeys` (exact boundary match)
+        val chunkKeys = chunk.map { it.toKey() }
+        val maxOverlap = minOf(OVERLAP_MAX_LEN, lastKeys.size, chunkKeys.size)
+        var overlapLen = 0
+        for (len in maxOverlap downTo 1) {
+            if (lastKeys.takeLast(len) == chunkKeys.take(len)) {
+                overlapLen = len
+                break
+            }
+        }
+
+        val fresh = if (overlapLen > 0) {
+            chunk.subList(overlapLen, chunk.size)
+        } else {
+            // Also guard against a single push re-appearing inside the immediate tail window
+            // (e.g. when backend flushed a partial duplicate without clean prefix alignment)
+            val tailCounts = HashMap<PushKey, Int>()
+            for (k in lastKeys.takeLast(RECENT_TAIL_GUARD_LEN)) {
+                tailCounts[k] = (tailCounts[k] ?: 0) + 1
+            }
+            val result = mutableListOf<PttPush>()
+            for (i in chunk.indices) {
+                val k = chunkKeys[i]
+                val remaining = tailCounts[k] ?: 0
+                if (remaining > 0 && result.isEmpty()) {
+                    // Skip leading overlapping pushes already present at the tail
+                    tailCounts[k] = remaining - 1
+                } else {
+                    result.add(chunk[i])
+                }
+            }
+            result
+        }
+
+        for (push in fresh) {
+            val k = push.toKey()
+            recordSeen(k)
+        }
+        if (fresh.isNotEmpty()) {
+            lastKeys = (lastKeys + fresh.map { it.toKey() }).takeLast(SEEN_WINDOW_CAPACITY)
+        }
+        return fresh
     }
 
     fun diffNewPushes(
@@ -210,14 +336,12 @@ class PttWebPushDeduplicator {
             return allPushes
         }
 
-        // Fast path: identical tail length and identical tail content
         if (newKeys.size == lastKeys.size &&
             newKeys.takeLast(ANCHOR_MAX_LEN) == lastKeys.takeLast(ANCHOR_MAX_LEN)
         ) {
             return emptyList()
         }
 
-        // Try matching a trailing anchor window from lastKeys inside newKeys (searching from end)
         val anchorLen = minOf(ANCHOR_MAX_LEN, lastKeys.size)
         for (len in anchorLen downTo 1) {
             val anchor = lastKeys.takeLast(len)
@@ -232,7 +356,6 @@ class PttWebPushDeduplicator {
             }
         }
 
-        // Fallback: if the list grew, emit only the tail beyond lastKeys.size
         val fallbackNew = if (allPushes.size > lastKeys.size) {
             allPushes.subList(lastKeys.size, allPushes.size).toList()
         } else {
@@ -240,6 +363,16 @@ class PttWebPushDeduplicator {
         }
         lastKeys = newKeys
         return fallbackNew
+    }
+
+    private fun recordSeen(key: PushKey) {
+        seenWindow.addLast(key)
+        seenCounts[key] = (seenCounts[key] ?: 0) + 1
+        while (seenWindow.size > SEEN_WINDOW_CAPACITY) {
+            val removed = seenWindow.removeFirst()
+            val c = (seenCounts[removed] ?: 1) - 1
+            if (c <= 0) seenCounts.remove(removed) else seenCounts[removed] = c
+        }
     }
 
     private fun findLastSublistEnd(haystack: List<PushKey>, needle: List<PushKey>): Int {
@@ -267,5 +400,8 @@ class PttWebPushDeduplicator {
 
     companion object {
         private const val ANCHOR_MAX_LEN = 5
+        private const val OVERLAP_MAX_LEN = 20
+        private const val RECENT_TAIL_GUARD_LEN = 12
+        private const val SEEN_WINDOW_CAPACITY = 200
     }
 }

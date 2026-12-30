@@ -68,10 +68,12 @@ class DanmakuOverlayService : Service() {
     private var lastPassword: String = ""
     private var lastTarget: ArticleTarget? = null
 
-    // Burst pacing: pushes arriving together (e.g. a home run!) are spread smoothly over the
-    // polling interval instead of all popping up in the same frame. Main-thread only.
+    // Burst pacing: spreads batches flushed by PTT /poll smoothly across the estimated
+    // inter-batch interval so hot threads flow continuously instead of dumping & stalling.
     private val pacedQueue = ArrayDeque<PttPush>()
     private var pacerJob: Job? = null
+    private var lastBatchArrivedAtMs: Long = 0L
+    private var estimatedBatchIntervalMs: Long = 7000L
 
     // Notification throttling: status updates every poll, but the notification only refreshes
     // when something meaningful changes (or at most every few seconds).
@@ -238,6 +240,8 @@ class DanmakuOverlayService : Service() {
         if (clearHistory) {
             DanmakuRepository.clearHistory()
             pacedQueue.clear()
+            lastBatchArrivedAtMs = 0L
+            estimatedBatchIntervalMs = if (sourceMode == PttSourceMode.WEB_NO_LOGIN) 7000L else 2500L
             overlayView?.clearAll()
         }
 
@@ -341,9 +345,19 @@ class DanmakuOverlayService : Service() {
         }
     }
 
-    /** Thread-safe entry point: hops to the main thread and feeds the burst pacer. */
+    /** Thread-safe entry point: hops to the main thread and feeds the continuous burst pacer. */
     private fun submitPush(push: PttPush) {
         serviceScope.launch {
+            val now = SystemClock.elapsedRealtime()
+            if (lastBatchArrivedAtMs > 0L) {
+                val gap = now - lastBatchArrivedAtMs
+                if (gap > 1500L) {
+                    val clampedGap = gap.coerceIn(3000L, 12_000L)
+                    estimatedBatchIntervalMs = (estimatedBatchIntervalMs * 0.6 + clampedGap * 0.4).toLong()
+                }
+            }
+            lastBatchArrivedAtMs = now
+
             if (pacedQueue.size >= MAX_PACED_BACKLOG) {
                 pacedQueue.removeFirst() // drop stale pushes if we fall far behind
             }
@@ -358,10 +372,14 @@ class DanmakuOverlayService : Service() {
             while (pacedQueue.isNotEmpty()) {
                 dispatchPushToOverlay(pacedQueue.removeFirst())
                 if (pacedQueue.isEmpty()) break
-                val intervalMs = (DanmakuRepository.config.value.refreshIntervalSec * 1000f)
-                    .toLong()
-                    .coerceIn(1500L, 10_000L)
-                val perItemMs = (intervalMs / (pacedQueue.size + 1)).coerceIn(60L, 700L)
+                val targetWindowMs = if (activeSourceMode == PttSourceMode.WEB_NO_LOGIN) {
+                    estimatedBatchIntervalMs
+                } else {
+                    (DanmakuRepository.config.value.refreshIntervalSec * 1000f)
+                        .toLong()
+                        .coerceIn(1500L, 10_000L)
+                }
+                val perItemMs = (targetWindowMs / (pacedQueue.size + 1)).coerceIn(80L, 850L)
                 delay(perItemMs)
             }
         }

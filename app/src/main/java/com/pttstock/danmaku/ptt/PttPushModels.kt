@@ -44,9 +44,16 @@ data class PttWebArticleSummary(
     val isPinned: Boolean = false
 )
 
+data class PollingMeta(
+    val pollUrl: String,
+    val longPollUrl: String,
+    val offset: Long
+)
+
 data class ParsedWebArticle(
     val title: String,
-    val pushes: List<PttPush>
+    val pushes: List<PttPush>,
+    val pollingMeta: PollingMeta? = null
 )
 
 enum class ConnectionState {
