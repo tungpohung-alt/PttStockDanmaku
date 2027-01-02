@@ -14,6 +14,11 @@ enum class PushTag(val symbol: String) {
     }
 }
 
+enum class PttSourceMode {
+    WEB_NO_LOGIN,
+    WEBSOCKET_LOGIN
+}
+
 data class PttPush(
     val tag: PushTag,
     val author: String,
@@ -25,7 +30,30 @@ data class PttPush(
 
 data class ArticleTarget(
     val board: String,
-    val keyword: String
+    val keyword: String = "",
+    val articleUrl: String = "",
+    val articleTitle: String = ""
+)
+
+data class PttWebArticleSummary(
+    val title: String,
+    val url: String,
+    val author: String,
+    val date: String,
+    val pushCount: String,
+    val isPinned: Boolean = false
+)
+
+data class PollingMeta(
+    val pollUrl: String,
+    val longPollUrl: String,
+    val offset: Long
+)
+
+data class ParsedWebArticle(
+    val title: String,
+    val pushes: List<PttPush>,
+    val pollingMeta: PollingMeta? = null
 )
 
 enum class ConnectionState {
@@ -42,7 +70,7 @@ enum class ConnectionState {
 data class StatusSnapshot(
     val state: ConnectionState = ConnectionState.IDLE,
     val message: String = "尚未啟動",
-    val board: String = "Stock",
+    val board: String = "Baseball",
     val articleLabel: String = "",
     val totalPushesSeen: Int = 0,
     val lastUpdateEpochMs: Long = 0L,

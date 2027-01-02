@@ -18,6 +18,7 @@ import androidx.core.content.ContextCompat
 import com.pttstock.danmaku.data.AppPreferences
 import com.pttstock.danmaku.overlay.DanmakuOverlayService
 import com.pttstock.danmaku.overlay.DanmakuRepository
+import com.pttstock.danmaku.ptt.PttWebHtmlParser
 import com.pttstock.danmaku.ui.MainScreen
 import com.pttstock.danmaku.ui.PttDanmakuTheme
 
@@ -27,6 +28,7 @@ class MainActivity : ComponentActivity() {
 
     private var hasOverlayPermission by mutableStateOf(false)
     private var hasNotificationPermission by mutableStateOf(true)
+    private var sharedArticle by mutableStateOf<Pair<String, String>?>(null)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -41,6 +43,7 @@ class MainActivity : ComponentActivity() {
         prefs = AppPreferences(this)
         DanmakuRepository.updateConfig(prefs.loadDanmakuConfig())
         refreshPermissions()
+        extractSharedArticle(intent)
 
         setContent {
             PttDanmakuTheme {
@@ -48,11 +51,13 @@ class MainActivity : ComponentActivity() {
                     prefs = prefs,
                     hasOverlayPermission = hasOverlayPermission,
                     hasNotificationPermission = hasNotificationPermission,
+                    sharedArticle = sharedArticle,
+                    onConsumeSharedArticle = { sharedArticle = null },
                     onRequestOverlayPermission = { openOverlaySettings() },
                     onOpenAppInfoSettings = { openAppInfoSettings() },
                     onRequestNotificationPermission = { requestNotificationPermission() },
-                    onStartService = { user, pass, target ->
-                        DanmakuOverlayService.startMonitoring(this, user, pass, target)
+                    onStartService = { sourceMode, user, pass, target ->
+                        DanmakuOverlayService.startMonitoring(this, sourceMode, user, pass, target)
                     },
                     onStopService = { DanmakuOverlayService.stopDanmaku(this) },
                     onSendTestDanmaku = { DanmakuOverlayService.sendTestDanmaku(this) }
@@ -61,9 +66,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        extractSharedArticle(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         refreshPermissions()
+    }
+
+    private fun extractSharedArticle(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val text = intent.getStringExtra(Intent.EXTRA_TEXT) ?: return
+        val parsed = PttWebHtmlParser.parsePttArticleUrl(text) ?: return
+        sharedArticle = parsed
     }
 
     private fun refreshPermissions() {
